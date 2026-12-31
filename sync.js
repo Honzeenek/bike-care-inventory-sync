@@ -27,7 +27,7 @@
  *   SHOPIFY_LOCATION_ID    default gid://shopify/Location/120161861972
  *   SKU_PREFIX             comma-separated prefixes, default "DY-,BX,BE,BS,BY,WC"
  *                          (DY- = Dynamic; BX/BE/BS/BY = KMC chains, WC = KMC links)
- *   API_VERSION            default "2025-07"
+ *   API_VERSION            default "2026-10"
  *   MIN_FEED_ITEMS         safety floor; abort if fewer matching items parsed (default 10)
  *   DRY_RUN                "1" = log what would change, write nothing
  *   FEED_FILE              read a local XML file instead of FEED_URL (for testing)
@@ -52,7 +52,7 @@ const {
   FEED_FILE,
   SHOPIFY_LOCATION_ID = "gid://shopify/Location/120161861972",
   SKU_PREFIX = "DY-,BX,BE,BS,BY,WC",
-  API_VERSION = "2025-07",
+  API_VERSION = "2026-10",
   MIN_FEED_ITEMS = "10",
   DRY_RUN = "",
   DEBUG_SKU = "", // comma-separated CODE(s) → print raw feed block(s) and exit-safe
@@ -176,6 +176,7 @@ function debugFind(xml, term) {
 // ---------------------------------------------------------------------------
 // Low-level call: returns the raw { ok, status, json } so callers can decide
 // whether an error is fatal.
+let reportedApiVersion = false;
 async function gql(query, variables) {
   const res = await fetch(
     `https://${SHOPIFY_STORE_DOMAIN}/admin/api/${API_VERSION}/graphql.json`,
@@ -188,6 +189,16 @@ async function gql(query, variables) {
       body: JSON.stringify({ query, variables }),
     },
   );
+  if (!reportedApiVersion) {
+    const effectiveVersion = res.headers.get("X-Shopify-API-Version");
+    if (effectiveVersion) {
+      reportedApiVersion = true;
+      log(`Shopify API: requested=${API_VERSION}, effective=${effectiveVersion}`);
+      if (effectiveVersion !== API_VERSION) {
+        log("⚠ Shopify served a different API version — check API_VERSION before the next retirement.");
+      }
+    }
+  }
   return { ok: res.ok, status: res.status, json: await res.json() };
 }
 
@@ -379,8 +390,8 @@ async function enforceDenyPolicy(records) {
 }
 
 const SET_QUANTITIES = `
-  mutation SetStock($input: InventorySetQuantitiesInput!) {
-    inventorySetQuantities(input: $input) {
+  mutation SetStock($input: InventorySetQuantitiesInput!, $idempotencyKey: String!) {
+    inventorySetQuantities(input: $input) @idempotent(key: $idempotencyKey) {
       userErrors { field message }
     }
   }`;
@@ -389,11 +400,13 @@ async function setQuantities(quantities) {
   // inventorySetQuantities accepts up to 250 quantities per call.
   for (let i = 0; i < quantities.length; i += 250) {
     const chunk = quantities.slice(i, i + 250);
+    // One key per distinct batch. Do not retry an uncertain/stale write blindly:
+    // the next loop iteration re-reads store quantities before making a new attempt.
     const data = await shopify(SET_QUANTITIES, {
+      idempotencyKey: crypto.randomUUID(),
       input: {
         name: "available",
         reason: "correction",
-        ignoreCompareQuantity: true,
         quantities: chunk,
       },
     });
@@ -488,7 +501,14 @@ async function setQuantities(quantities) {
     if (!Object.prototype.hasOwnProperty.call(feed, r.sku)) continue;
     const target = Math.max(0, feed[r.sku] - r.committed);
     if (r.available === target) continue;
-    quantities.push({ inventoryItemId: r.inventoryItemId, locationId: SHOPIFY_LOCATION_ID, quantity: target });
+    quantities.push({
+      inventoryItemId: r.inventoryItemId,
+      locationId: SHOPIFY_LOCATION_ID,
+      quantity: target,
+      // Compare against the value just read so concurrent stock changes cannot
+      // be overwritten. An unavailable level has no comparable quantity.
+      changeFromQuantity: r.available,
+    });
     updated.push(`${r.sku}=${target}${r.committed ? ` (feed=${feed[r.sku]}−committed=${r.committed})` : ""}`);
   }
 
