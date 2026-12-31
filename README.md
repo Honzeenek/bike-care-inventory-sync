@@ -16,8 +16,11 @@ Keeps Shopify stock in sync with the **Schindler B2B** XML feed, near-real-time
    `inventorySetQuantities` to `max(0, feed − committed)` — locally committed
    (unfulfilled-order) units are subtracted because Schindler's feed can't know
    about our sales until the B2B order is placed. Only actual diffs are written;
-   if the parsed feed is identical to the previous loop iteration, all Shopify
-   calls are skipped.
+   writes compare against the available quantity read from Shopify and use a unique
+   idempotency key for each batch. Conflicts fail safely and a subsequent loop
+   computes the target again from fresh store quantities. The first API response
+   also logs the requested and effective Shopify API versions. If the parsed feed
+   is identical to the previous loop iteration, all Shopify calls are skipped.
 5. Forces `inventoryPolicy = DENY` on every managed variant, so items synced to
    0 actually show as **sold out** instead of "continue selling when out of
    stock" (which would keep them buyable at 0). Idempotent — a no-op once the
@@ -110,9 +113,15 @@ SHOPIFY_STORE_DOMAIN=... SHOPIFY_ADMIN_TOKEN=... node sync.js
 | `FEED_URL` | — | live gzip feed URL |
 | `SHOPIFY_LOCATION_ID` | `gid://shopify/Location/120161861972` | "Shop location" |
 | `SKU_PREFIX` | `DY-,BX,BE,BS,BY,WC` | comma-separated SKU prefixes this sync owns (Dynamic + KMC) |
-| `API_VERSION` | `2025-07` | Admin API version |
+| `API_VERSION` | `2026-10` | Admin API version |
 | `MIN_FEED_ITEMS` | `10` | safety floor |
 | `DRY_RUN` | — | `1` = log only |
 | `AUDIT` | — | `1` = read-only report: feed vs live store qty + tracking, no writes |
 | `DEBUG_SKU` | — | comma-separated CODE(s); print raw feed block(s), no writes |
 | `FEED_FILE` | — | read local XML instead of `FEED_URL` |
+
+## Offline regression tests
+
+Run `npm test` to exercise stock writes against a mocked Shopify API, including
+unchanged stock, compare-and-swap conflicts, dry-run, feed safety and batching.
+The tests never use the live shop, feed or credentials.
